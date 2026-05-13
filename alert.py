@@ -1,0 +1,215 @@
+# alert.py — Alert system: state machine, sound, counter tracking
+
+import os
+import time
+
+from config import (
+    EAR_THRESHOLD,
+    EAR_CONSEC_FRAMES,
+    EAR_WARNING_FRAMES,
+    MAR_THRESHOLD,
+    MAR_CONSEC_FRAMES,
+    ALERT_SOUND_PATH,
+    FATIGUE_DROWSY_RATE,
+    FATIGUE_WARNING_RATE,
+    FATIGUE_DECAY_RATE,
+    FATIGUE_YAWN_BONUS,
+)
+
+# ── Optional pygame import ────────────────────────────────────────────────────
+try:
+    import pygame
+    pygame.mixer.init()
+    _PYGAME_AVAILABLE = True
+except (ImportError, Exception):
+    _PYGAME_AVAILABLE = False
+
+
+def _load_sound(path: str):
+    """
+    Attempt to load an alert sound.  Returns a pygame.mixer.Sound object
+    on success, or None if pygame is unavailable or the file is missing.
+    """
+    if not _PYGAME_AVAILABLE:
+        return None
+    if not os.path.isfile(path):
+        return None
+    try:
+        return pygame.mixer.Sound(path)
+    except Exception:
+        return None
+
+
+class AlertSystem:
+    """
+    Stateful alert system that tracks consecutive frame counters and
+    produces a state string: "NORMAL", "WARNING", or "DROWSY".
+
+    Public attributes
+    -----------------
+    state           : str   — current state ("NORMAL" | "WARNING" | "DROWSY")
+    yawn_detected   : bool  — True while a yawn is actively detected
+    alert_count     : int   — cumulative number of DROWSY events this session
+    yawn_count      : int   — cumulative number of yawn events this session
+    eye_counter     : int   — consecutive frames where EAR < threshold
+    mar_counter     : int   — consecutive frames where MAR > threshold
+    """
+
+    # ── State constants ───────────────────────────────────────────────────────
+    STATE_NORMAL  = "NORMAL"
+    STATE_WARNING = "WARNING"
+    STATE_DROWSY  = "DROWSY"
+
+    def __init__(self, ear_threshold: float = EAR_THRESHOLD):
+        self._ear_threshold = ear_threshold   # can be updated after calibration
+
+        self._sound = _load_sound(ALERT_SOUND_PATH)
+        self._sound_playing = False
+        self._last_sound_time = 0.0
+
+        # Counters
+        self.eye_counter   = 0
+        self.mar_counter   = 0
+        self.alert_count   = 0
+        self.yawn_count    = 0
+        self.fatigue_score = 0.0
+
+        # Derived flags / state
+        self.state          = self.STATE_NORMAL
+        self.yawn_detected  = False
+
+        # Track previous state so we can count edge-triggered events
+        self._prev_state    = self.STATE_NORMAL
+        self._prev_yawn     = False
+
+    # ── Public API ────────────────────────────────────────────────────────────
+
+    def update(self, ear: float, mar: float, face_detected: bool) -> str:
+        """
+        Call once per frame with the current EAR, MAR, and face-detected flag.
+
+        Returns
+        -------
+        str  — one of "NORMAL", "WARNING", "DROWSY"
+        """
+        if not face_detected:
+            # No face → treat as normal, decay counters gradually
+            self._decay_counters()
+            self._update_sound(self.STATE_NORMAL)
+            self.state = self.STATE_NORMAL
+            self.yawn_detected = False
+            return self.state
+
+        # ── EAR counter ───────────────────────────────────────────────────────
+        if ear < self._ear_threshold:
+            self.eye_counter += 1
+        else:
+            self.eye_counter = 0
+
+        # ── MAR counter ───────────────────────────────────────────────────────
+        if mar > MAR_THRESHOLD:
+            self.mar_counter += 1
+        else:
+            self.mar_counter = 0
+
+        # ── Determine yawn (leading-edge counter) ─────────────────────────────
+        if self.mar_counter >= MAR_CONSEC_FRAMES:
+            self.yawn_detected = True
+        else:
+            self.yawn_detected = False
+
+        # Count yawn only on the leading edge (first frame threshold is crossed)
+        if self.yawn_detected and not self._prev_yawn:
+            self.yawn_count += 1
+
+        # ── Determine drowsiness state ────────────────────────────────────────
+        if self.eye_counter >= EAR_CONSEC_FRAMES:
+            new_state = self.STATE_DROWSY
+        elif self.eye_counter >= EAR_WARNING_FRAMES:
+            new_state = self.STATE_WARNING
+        else:
+            new_state = self.STATE_NORMAL
+
+        # Count alert on leading edge (NORMAL/WARNING → DROWSY)
+        if new_state == self.STATE_DROWSY and self._prev_state != self.STATE_DROWSY:
+            self.alert_count += 1
+
+        # ── Update fatigue score ──────────────────────────────────────────────
+        if new_state == self.STATE_DROWSY:
+            self.fatigue_score = min(100.0, self.fatigue_score + FATIGUE_DROWSY_RATE)
+        elif new_state == self.STATE_WARNING:
+            self.fatigue_score = min(100.0, self.fatigue_score + FATIGUE_WARNING_RATE)
+        else:
+            self.fatigue_score = max(0.0, self.fatigue_score - FATIGUE_DECAY_RATE)
+        if self.yawn_detected and not self._prev_yawn:
+            self.fatigue_score = min(100.0, self.fatigue_score + FATIGUE_YAWN_BONUS)
+
+        self._update_sound(new_state)
+
+        # Persist state for next frame
+        self._prev_state = new_state
+        self._prev_yawn  = self.yawn_detected
+        self.state       = new_state
+
+        return self.state
+
+    def reset(self):
+        """Reset all counters and state (keep cumulative counts intact)."""
+        self.eye_counter      = 0
+        self.mar_counter      = 0
+        self.state            = self.STATE_NORMAL
+        self.yawn_detected    = False
+        self._prev_state      = self.STATE_NORMAL
+        self._prev_yawn       = False
+        self._last_sound_time = 0.0
+        self._stop_sound()
+
+    def reset_all(self):
+        """Full reset including cumulative alert / yawn counts."""
+        self.reset()
+        self.alert_count   = 0
+        self.yawn_count    = 0
+        self.fatigue_score = 0.0
+
+    @property
+    def ear_threshold(self) -> float:
+        return self._ear_threshold
+
+    def set_threshold(self, threshold: float) -> None:
+        """Update EAR threshold (call after calibration)."""
+        self._ear_threshold = threshold
+
+    # ── Private helpers ───────────────────────────────────────────────────────
+
+    def _decay_counters(self):
+        """Gradually decay counters when no face is detected."""
+        self.eye_counter = max(0, self.eye_counter - 1)
+        self.mar_counter = max(0, self.mar_counter - 1)
+
+    _SOUND_COOLDOWN = 3.0   # seconds between repeat plays while DROWSY
+
+    def _update_sound(self, state: str):
+        """Play alert sound when DROWSY with cooldown; stop it otherwise."""
+        if not _PYGAME_AVAILABLE or self._sound is None:
+            return
+
+        if state == self.STATE_DROWSY:
+            now = time.time()
+            if now - self._last_sound_time >= self._SOUND_COOLDOWN:
+                try:
+                    self._sound.stop()   # cut off any still-running play
+                    self._sound.play()   # play once (no loop)
+                    self._last_sound_time = now
+                    self._sound_playing = True
+                except Exception:
+                    pass
+        else:
+            self._stop_sound()
+
+    def _stop_sound(self):
+        if _PYGAME_AVAILABLE and self._sound is not None and self._sound_playing:
+            try:
+                self._sound.stop()
+            except Exception:
+                pass
+        self._sound_playing = False
