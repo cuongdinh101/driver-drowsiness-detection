@@ -5,15 +5,16 @@ import time
 
 from config import (
     EAR_THRESHOLD,
-    EAR_CONSEC_FRAMES,
-    EAR_WARNING_FRAMES,
+    EAR_DROWSY_SECONDS,
+    EAR_WARNING_SECONDS,
     MAR_THRESHOLD,
-    MAR_CONSEC_FRAMES,
+    MAR_YAWN_SECONDS,
     ALERT_SOUND_PATH,
     FATIGUE_DROWSY_RATE,
     FATIGUE_WARNING_RATE,
     FATIGUE_DECAY_RATE,
     FATIGUE_YAWN_BONUS,
+    MAX_TRACKING_GAP_SECONDS,
 )
 
 # ── Optional pygame import ────────────────────────────────────────────────────
@@ -82,50 +83,109 @@ class AlertSystem:
         self._prev_state    = self.STATE_NORMAL
         self._prev_yawn     = False
 
+        # Time-based detection state
+        self._eye_closed_since = None
+        self._mouth_open_since = None
+        self._last_update_time = None
+
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def update(self, ear: float, mar: float, face_detected: bool) -> str:
+    def update(
+        self,
+        ear: float,
+        mar: float,
+        face_detected: bool,
+        now: float = None,
+    ) -> str:
         """
         Call once per frame with the current EAR, MAR, and face-detected flag.
+        ``now`` accepts a monotonic timestamp for deterministic tests. Runtime
+        callers can omit it.
 
         Returns
         -------
         str  — one of "NORMAL", "WARNING", "DROWSY"
         """
+        if now is None:
+            now = time.monotonic()
+        elapsed = (
+            0.0
+            if self._last_update_time is None
+            else max(0.0, now - self._last_update_time)
+        )
+        self._last_update_time = now
+
+        if elapsed > MAX_TRACKING_GAP_SECONDS:
+            # Tracking continuity was lost. Start timing observations again
+            # instead of counting the unobserved interval as eye closure/yawn.
+            self.eye_counter = 0
+            self.mar_counter = 0
+            self._eye_closed_since = None
+            self._mouth_open_since = None
+            self._prev_state = self.STATE_NORMAL
+            self._prev_yawn = False
+            elapsed = 0.0
+
         if not face_detected:
-            # No face → treat as normal, decay counters gradually
+            # No face → return to a clean NORMAL state while counters and
+            # fatigue decay. Reset edge flags so future events are counted.
             self._decay_counters()
+            self.fatigue_score = max(
+                0.0, self.fatigue_score - FATIGUE_DECAY_RATE * elapsed
+            )
             self._update_sound(self.STATE_NORMAL)
-            self.state = self.STATE_NORMAL
+            self.state         = self.STATE_NORMAL
             self.yawn_detected = False
+            self._prev_state   = self.STATE_NORMAL
+            self._prev_yawn    = False
+            self._eye_closed_since = None
+            self._mouth_open_since = None
             return self.state
 
         # ── EAR counter ───────────────────────────────────────────────────────
         if ear < self._ear_threshold:
             self.eye_counter += 1
+            if self._eye_closed_since is None:
+                self._eye_closed_since = now
         else:
             self.eye_counter = 0
+            self._eye_closed_since = None
 
         # ── MAR counter ───────────────────────────────────────────────────────
         if mar > MAR_THRESHOLD:
             self.mar_counter += 1
+            if self._mouth_open_since is None:
+                self._mouth_open_since = now
         else:
             self.mar_counter = 0
+            self._mouth_open_since = None
+
+        eye_closed_duration = (
+            0.0
+            if self._eye_closed_since is None
+            else now - self._eye_closed_since
+        )
+        mouth_open_duration = (
+            0.0
+            if self._mouth_open_since is None
+            else now - self._mouth_open_since
+        )
 
         # ── Determine yawn (leading-edge counter) ─────────────────────────────
-        if self.mar_counter >= MAR_CONSEC_FRAMES:
+        if mouth_open_duration >= MAR_YAWN_SECONDS:
             self.yawn_detected = True
         else:
             self.yawn_detected = False
 
-        # Count yawn only on the leading edge (first frame threshold is crossed)
-        if self.yawn_detected and not self._prev_yawn:
+        # Count and alert only on the leading edge (first threshold crossing).
+        yawn_started = self.yawn_detected and not self._prev_yawn
+        if yawn_started:
             self.yawn_count += 1
 
         # ── Determine drowsiness state ────────────────────────────────────────
-        if self.eye_counter >= EAR_CONSEC_FRAMES:
+        if eye_closed_duration >= EAR_DROWSY_SECONDS:
             new_state = self.STATE_DROWSY
-        elif self.eye_counter >= EAR_WARNING_FRAMES:
+        elif eye_closed_duration >= EAR_WARNING_SECONDS:
             new_state = self.STATE_WARNING
         else:
             new_state = self.STATE_NORMAL
@@ -136,15 +196,21 @@ class AlertSystem:
 
         # ── Update fatigue score ──────────────────────────────────────────────
         if new_state == self.STATE_DROWSY:
-            self.fatigue_score = min(100.0, self.fatigue_score + FATIGUE_DROWSY_RATE)
+            self.fatigue_score = min(
+                100.0, self.fatigue_score + FATIGUE_DROWSY_RATE * elapsed
+            )
         elif new_state == self.STATE_WARNING:
-            self.fatigue_score = min(100.0, self.fatigue_score + FATIGUE_WARNING_RATE)
+            self.fatigue_score = min(
+                100.0, self.fatigue_score + FATIGUE_WARNING_RATE * elapsed
+            )
         else:
-            self.fatigue_score = max(0.0, self.fatigue_score - FATIGUE_DECAY_RATE)
-        if self.yawn_detected and not self._prev_yawn:
+            self.fatigue_score = max(
+                0.0, self.fatigue_score - FATIGUE_DECAY_RATE * elapsed
+            )
+        if yawn_started:
             self.fatigue_score = min(100.0, self.fatigue_score + FATIGUE_YAWN_BONUS)
 
-        self._update_sound(new_state)
+        self._update_sound(new_state, yawn_started=yawn_started)
 
         # Persist state for next frame
         self._prev_state = new_state
@@ -162,6 +228,9 @@ class AlertSystem:
         self._prev_state      = self.STATE_NORMAL
         self._prev_yawn       = False
         self._last_sound_time = 0.0
+        self._eye_closed_since = None
+        self._mouth_open_since = None
+        self._last_update_time = None
         self._stop_sound()
 
     def reset_all(self):
@@ -188,9 +257,21 @@ class AlertSystem:
 
     _SOUND_COOLDOWN = 3.0   # seconds between repeat plays while DROWSY
 
-    def _update_sound(self, state: str):
-        """Play alert sound when DROWSY with cooldown; stop it otherwise."""
+    def _update_sound(self, state: str, yawn_started: bool = False):
+        """Play once for a new yawn, or repeat with cooldown while DROWSY."""
         if not _PYGAME_AVAILABLE or self._sound is None:
+            return
+
+        if yawn_started:
+            try:
+                self._sound.stop()
+                self._sound.play()
+                self._last_sound_time = time.time()
+                # Let this one-shot finish; the following NORMAL frame should
+                # not cut the yawn notification off.
+                self._sound_playing = False
+            except Exception:
+                pass
             return
 
         if state == self.STATE_DROWSY:

@@ -2,10 +2,13 @@
 #
 # Controls
 #   q / Q  : quit
-#   r / R  : reset frame counters (keeps cumulative counts)
+#   r / R  : reset detection state and cumulative counts
 
+import argparse
+import os
 import sys
 import time
+from datetime import datetime
 
 import cv2
 import numpy as np
@@ -15,6 +18,10 @@ from config import (
     COLOR_GREEN, COLOR_RED, COLOR_ORANGE, COLOR_YELLOW, COLOR_WHITE, COLOR_BLACK,
     EAR_THRESHOLD,
     CALIBRATION_DURATION, CALIBRATION_MIN_SAMPLES, CALIBRATION_FACTOR,
+    CALIBRATION_LOWER_PERCENTILE, CALIBRATION_UPPER_PERCENTILE,
+    CALIBRATION_THRESHOLD_MIN, CALIBRATION_THRESHOLD_MAX,
+    MAX_CAMERA_READ_FAILURES,
+    SCREENSHOTS_DIR,
 )
 from detector        import Detector
 from alert           import AlertSystem
@@ -95,7 +102,7 @@ def draw_status_panel(
 
     # Row 1 — EAR
     ear_color = COLOR_RED if ear < ear_threshold else COLOR_GREEN
-    cv2.putText(frame, f"EAR   : {ear:.3f}", (tx, ty_start + lh),
+    cv2.putText(frame, f"EAR*  : {ear:.3f}", (tx, ty_start + lh),
                 font, font_label, ear_color, 1, cv2.LINE_AA)
 
     # Row 2 — Threshold (dynamic or default)
@@ -190,7 +197,7 @@ def draw_bottom_bar(frame: np.ndarray) -> None:
     cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
 
     font = cv2.FONT_HERSHEY_SIMPLEX
-    msg  = "Q: quit  |  R: reset  |  C: recalibrate"
+    msg  = "Q: quit  |  R: reset  |  C: recalibrate  |  S: screenshot"
     (tw, _), _ = cv2.getTextSize(msg, font, 0.45, 1)
     tx = (w - tw) // 2
     cv2.putText(frame, msg, (tx, h - 8), font, 0.45, COLOR_WHITE, 1, cv2.LINE_AA)
@@ -212,12 +219,53 @@ def draw_fps(frame: np.ndarray, fps: float) -> None:
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, COLOR_WHITE, 1, cv2.LINE_AA)
 
 
+# ── Screenshot ───────────────────────────────────────────────────────────────
+
+def save_screenshot(frame: np.ndarray) -> str:
+    """Save an annotated frame and return its absolute path."""
+    os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    path = os.path.join(SCREENSHOTS_DIR, f"demo_{timestamp}.png")
+    if not cv2.imwrite(path, frame):
+        raise OSError(f"OpenCV could not write screenshot: {path}")
+    return os.path.abspath(path)
+
+
 # ── Calibration ───────────────────────────────────────────────────────────────
 
-def run_calibration(cap: cv2.VideoCapture, detector) -> tuple:
+def calculate_calibrated_threshold(ear_samples) -> tuple:
+    """
+    Return (threshold, baseline_ear, clean_sample_count).
+
+    The lowest and highest sample tails are removed before taking the median,
+    making calibration resistant to blinks, tracking spikes, and other
+    short-lived outliers.
+    """
+    samples = np.asarray(ear_samples, dtype=np.float64)
+    samples = samples[np.isfinite(samples)]
+    if samples.size == 0:
+        return EAR_THRESHOLD, 0.0, 0
+
+    lower = np.percentile(samples, CALIBRATION_LOWER_PERCENTILE)
+    upper = np.percentile(samples, CALIBRATION_UPPER_PERCENTILE)
+    clean_samples = samples[(samples >= lower) & (samples <= upper)]
+    if clean_samples.size == 0:
+        return EAR_THRESHOLD, 0.0, 0
+
+    baseline_ear = float(np.median(clean_samples))
+    threshold = float(np.clip(
+        baseline_ear * CALIBRATION_FACTOR,
+        CALIBRATION_THRESHOLD_MIN,
+        CALIBRATION_THRESHOLD_MAX,
+    ))
+    return round(threshold, 4), baseline_ear, int(clean_samples.size)
+
+
+def run_calibration(cap: cv2.VideoCapture, detector):
     """
     Show a CALIBRATION_DURATION-second screen, collect open-eye EAR samples,
-    and return (ear_threshold, avg_ear, n_samples, calibrated_bool).
+    and return (ear_threshold, baseline_ear, n_samples, calibrated_bool).
+    Returns None when the user presses Q to cancel the application.
     Falls back to EAR_THRESHOLD if not enough samples collected.
     """
     ear_samples = []
@@ -235,8 +283,9 @@ def run_calibration(cap: cv2.VideoCapture, detector) -> tuple:
         frame = cv2.flip(frame, 1)
 
         result = detector.process_frame(frame)
-        if result["face_detected"] and result["ear"] > 0.1:
-            ear_samples.append(result["ear"])
+        closure_ear = result.get("closure_ear", result["ear"])
+        if result["face_detected"] and closure_ear > 0.1:
+            ear_samples.append(closure_ear)
             draw_eye_contour(frame, result["left_eye_points"],  COLOR_GREEN)
             draw_eye_contour(frame, result["right_eye_points"], COLOR_GREEN)
 
@@ -254,7 +303,7 @@ def run_calibration(cap: cv2.VideoCapture, detector) -> tuple:
                     (10, 65), font, 0.58, COLOR_WHITE, 1, cv2.LINE_AA)
 
         if result["face_detected"]:
-            cv2.putText(frame, f"EAR: {result['ear']:.3f}",
+            cv2.putText(frame, f"EAR*: {closure_ear:.3f}",
                         (w - 155, 30), font, 0.65, COLOR_GREEN, 2, cv2.LINE_AA)
         else:
             cv2.putText(frame, "No face",
@@ -263,19 +312,65 @@ def run_calibration(cap: cv2.VideoCapture, detector) -> tuple:
         draw_bottom_bar(frame)
         cv2.imshow("Driver Drowsiness Detection", frame)
         if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q")):
-            return EAR_THRESHOLD, 0.0, 0, False
+            return None
 
     if len(ear_samples) >= CALIBRATION_MIN_SAMPLES:
-        avg_ear   = float(np.mean(ear_samples))
-        threshold = round(avg_ear * CALIBRATION_FACTOR, 4)
-        return threshold, avg_ear, len(ear_samples), True
+        threshold, baseline_ear, _ = calculate_calibrated_threshold(ear_samples)
+        return threshold, baseline_ear, len(ear_samples), True
     else:
         return EAR_THRESHOLD, 0.0, len(ear_samples), False
 
 
 # ── Main application ───────────────────────────────────────────────────────────
 
-def main():
+def _non_negative_camera_id(value: str) -> int:
+    camera_id = int(value)
+    if camera_id < 0:
+        raise argparse.ArgumentTypeError("camera ID must be zero or greater")
+    return camera_id
+
+
+def _ear_threshold_value(value: str) -> float:
+    threshold = float(value)
+    if not 0.0 < threshold < 1.0:
+        raise argparse.ArgumentTypeError("EAR threshold must be between 0 and 1")
+    return threshold
+
+
+def parse_args(argv=None):
+    """Parse and validate command-line options."""
+    parser = argparse.ArgumentParser(
+        description="Real-time driver drowsiness detection",
+    )
+    parser.add_argument(
+        "--camera",
+        type=_non_negative_camera_id,
+        default=0,
+        metavar="ID",
+        help="camera device ID (default: 0)",
+    )
+    parser.add_argument(
+        "--skip-calibration",
+        action="store_true",
+        help="start immediately with the default EAR threshold",
+    )
+    parser.add_argument(
+        "--ear-threshold",
+        type=_ear_threshold_value,
+        metavar="VALUE",
+        help="use a manual EAR threshold and skip calibration",
+    )
+    parser.add_argument(
+        "--auto-screenshot",
+        action="store_true",
+        help="save an annotated screenshot when a DROWSY event starts",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
     print("=" * 60)
     print("  Driver Drowsiness Detection System")
     print("  Press Q to quit | Press R to reset | Press C to recalibrate")
@@ -291,9 +386,9 @@ def main():
     print()
 
     # Open webcam
-    cap = cv2.VideoCapture(0)
+    cap = cv2.VideoCapture(args.camera)
     if not cap.isOpened():
-        print("[ERROR] Cannot open webcam (device 0). Exiting.")
+        print(f"[ERROR] Cannot open webcam (device {args.camera}). Exiting.")
         logger.log_session_end(alert.alert_count, alert.yawn_count)
         logger.close()
         detector.close()
@@ -304,13 +399,33 @@ def main():
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
     # ── Calibration phase ─────────────────────────────────────────────────────
-    print("  Starting calibration — please look at the camera with eyes open.")
-    ear_threshold, avg_ear, n_cal, calibrated = run_calibration(cap, detector)
-    if calibrated:
-        print(f"  Calibration OK:  avg_open_ear={avg_ear:.4f}  threshold={ear_threshold:.4f}  samples={n_cal}")
+    if args.ear_threshold is not None:
+        ear_threshold = args.ear_threshold
+        calibrated = False
+        print(f"  Using manual EAR threshold: {ear_threshold:.4f}")
+    elif args.skip_calibration:
+        ear_threshold = EAR_THRESHOLD
+        calibrated = False
+        print(f"  Calibration skipped. Using default EAR threshold: {ear_threshold:.4f}")
     else:
-        print(f"  Calibration skipped ({n_cal}/{CALIBRATION_MIN_SAMPLES} samples). Using default EAR_THRESHOLD={EAR_THRESHOLD}.")
-    ear_threshold = ear_threshold   # local variable used throughout the loop
+        print("  Starting calibration — please look at the camera with eyes open.")
+        calibration_result = run_calibration(cap, detector)
+        if calibration_result is None:
+            print("[INFO] Calibration cancelled. Exiting…")
+            logger.log_session_end(alert.alert_count, alert.yawn_count)
+            logger.close()
+            detector.close()
+            cap.release()
+            cv2.destroyAllWindows()
+            print("[INFO] Done.")
+            return
+
+        ear_threshold, baseline_ear, n_cal, calibrated = calibration_result
+        if calibrated:
+            print(f"  Calibration OK:  baseline_ear={baseline_ear:.4f}  threshold={ear_threshold:.4f}  samples={n_cal}")
+        else:
+            print(f"  Calibration skipped ({n_cal}/{CALIBRATION_MIN_SAMPLES} samples). Using default EAR_THRESHOLD={EAR_THRESHOLD}.")
+
     alert.set_threshold(ear_threshold)
 
     frame_count  = 0
@@ -324,31 +439,49 @@ def main():
     _drowsy_log_frames = 0   # frames since last DROWSY log
     DROWSY_LOG_INTERVAL = 60  # re-log DROWSY every ~2 s at 30 fps
 
-    _KEY_COOLDOWN = 0.5   # seconds between repeated R / C keypresses
+    _KEY_COOLDOWN = 0.5   # seconds between repeated R / C / S keypresses
     _last_r_time  = 0.0
     _last_c_time  = 0.0
+    _last_s_time  = 0.0
 
     session_start   = time.time()
     max_fatigue     = 0.0
     _fatigue_sum    = 0.0
     _fatigue_frames = 0
+    camera_read_failures = 0
 
     try:
         while True:
             ret, frame = cap.read()
             if not ret:
-                print("[WARNING] Failed to read frame. Retrying…")
+                camera_read_failures += 1
+                if camera_read_failures >= MAX_CAMERA_READ_FAILURES:
+                    print(
+                        "[ERROR] Camera frame reading failed "
+                        f"{camera_read_failures} consecutive times. Ending session."
+                    )
+                    break
+                print(
+                    "[WARNING] Failed to read frame "
+                    f"({camera_read_failures}/{MAX_CAMERA_READ_FAILURES}). Retrying…"
+                )
                 time.sleep(0.05)
                 continue
+            camera_read_failures = 0
 
             # Mirror effect (more intuitive for the driver)
             frame = cv2.flip(frame, 1)
 
             # ── Detection ─────────────────────────────────────────────────────
             result = detector.process_frame(frame)
-            state  = alert.update(result["ear"], result["mar"], result["face_detected"])
+            closure_ear = result.get("closure_ear", result["ear"])
+            state = alert.update(
+                closure_ear,
+                result["mar"],
+                result["face_detected"],
+            )
 
-            ear           = result["ear"]
+            ear           = closure_ear
             mar           = result["mar"]
             face_detected = result["face_detected"]
 
@@ -359,9 +492,12 @@ def main():
             _fatigue_frames += 1
 
             # ── Logging (edge-triggered) ───────────────────────────────────────
+            drowsy_started = (
+                state == "DROWSY" and _last_state != "DROWSY"
+            )
             if state == "DROWSY":
                 _drowsy_log_frames += 1
-                if _last_state != "DROWSY" or _drowsy_log_frames >= DROWSY_LOG_INTERVAL:
+                if drowsy_started or _drowsy_log_frames >= DROWSY_LOG_INTERVAL:
                     logger.log_event(
                         event_type=logger.EVENT_DROWSY_ALERT,
                         ear=ear, mar=mar, state=state,
@@ -421,6 +557,16 @@ def main():
             # Bottom bar
             draw_bottom_bar(frame)
 
+            # Optional evidence frame on the DROWSY leading edge. This is
+            # opt-in because screenshots may contain personally identifiable
+            # visual data.
+            if args.auto_screenshot and drowsy_started:
+                try:
+                    screenshot_path = save_screenshot(frame)
+                    print(f"[INFO] Automatic DROWSY screenshot saved: {screenshot_path}")
+                except OSError as exc:
+                    print(f"[ERROR] {exc}")
+
             # ── Display ───────────────────────────────────────────────────────
             cv2.imshow("Driver Drowsiness Detection", frame)
 
@@ -440,13 +586,28 @@ def main():
                 if _now - _last_c_time >= _KEY_COOLDOWN:
                     _last_c_time = _now
                     print("[INFO] Recalibrating…")
-                    ear_threshold, avg_ear, n_cal, calibrated = run_calibration(cap, detector)
-                    alert.set_threshold(ear_threshold)
-                    alert.reset()
-                    if calibrated:
-                        print(f"[INFO] Recalibrated: avg_open_ear={avg_ear:.4f}  threshold={ear_threshold:.4f}  samples={n_cal}")
+                    calibration_result = run_calibration(cap, detector)
+                    if calibration_result is None:
+                        print("[INFO] Recalibration cancelled.")
+                        break
+                    new_threshold, baseline_ear, n_cal, new_calibrated = calibration_result
+                    if new_calibrated:
+                        ear_threshold = new_threshold
+                        calibrated = True
+                        alert.set_threshold(ear_threshold)
+                        alert.reset()
+                        print(f"[INFO] Recalibrated: baseline_ear={baseline_ear:.4f}  threshold={ear_threshold:.4f}  samples={n_cal}")
                     else:
                         print(f"[INFO] Recalibration failed ({n_cal} samples). Keeping threshold={ear_threshold:.4f}.")
+            elif key in (ord("s"), ord("S")):
+                _now = time.time()
+                if _now - _last_s_time >= _KEY_COOLDOWN:
+                    _last_s_time = _now
+                    try:
+                        screenshot_path = save_screenshot(frame)
+                        print(f"[INFO] Screenshot saved: {screenshot_path}")
+                    except OSError as exc:
+                        print(f"[ERROR] {exc}")
 
     except KeyboardInterrupt:
         print("\n[INFO] Interrupted by user.")

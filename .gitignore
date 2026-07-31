@@ -21,5 +21,10 @@ reports/*.csv
 *.log
 *.tmp
 
+# Test / coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
 # Claude Code local settings
 .claude/

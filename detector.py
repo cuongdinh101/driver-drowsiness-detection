@@ -79,6 +79,11 @@ def _compute_mar(mouth_points: dict) -> float:
     return mar
 
 
+def _compute_closure_ear(left_ear: float, right_ear: float) -> float:
+    """Return the eye metric used for safety decisions."""
+    return min(left_ear, right_ear)
+
+
 class Detector:
     """
     Wraps MediaPipe FaceMesh and exposes a single `process_frame` method
@@ -110,6 +115,7 @@ class Detector:
             left_ear        float  — EAR for the left eye
             right_ear       float  — EAR for the right eye
             ear             float  — average EAR
+            closure_ear     float  — lower EAR; used for safety detection
             mar             float  — Mouth Aspect Ratio
             face_detected   bool
             landmarks       list   — raw MediaPipe NormalizedLandmark objects
@@ -129,6 +135,7 @@ class Detector:
             left_ear=0.0,
             right_ear=0.0,
             ear=0.0,
+            closure_ear=0.0,
             mar=0.0,
             face_detected=False,
             landmarks=[],
@@ -155,6 +162,10 @@ class Detector:
         right_ear = _compute_ear(right_eye_pts)
         left_ear  = _compute_ear(left_eye_pts)
         avg_ear   = (right_ear + left_ear) / 2.0
+        # Use the more-closed eye for safety detection. The average remains
+        # available for diagnostics, while closure_ear catches sustained
+        # unilateral eye closure that averaging can hide.
+        closure_ear = _compute_closure_ear(left_ear, right_ear)
 
         # ── Mouth points ──────────────────────────────────────────────────────
         mouth_dict = {
@@ -177,6 +188,7 @@ class Detector:
             left_ear=left_ear,
             right_ear=right_ear,
             ear=avg_ear,
+            closure_ear=closure_ear,
             mar=mar,
             face_detected=True,
             landmarks=lm,
