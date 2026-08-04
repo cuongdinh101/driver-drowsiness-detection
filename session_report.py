@@ -1,4 +1,4 @@
-# session_report.py — End-of-session summary: risk assessment and report file
+# session_report.py — Tổng hợp, đánh giá rủi ro và tạo báo cáo cuối phiên
 
 import os
 import time
@@ -35,8 +35,8 @@ def generate_report(
     log_path: str,
 ) -> str:
     """
-    Build a session summary, print it to terminal, save to reports/,
-    and return the path of the saved report file.
+    Tạo bản tổng hợp phiên, in ra terminal, lưu vào reports/ và trả về đường
+    dẫn của file báo cáo.
     """
     os.makedirs(REPORTS_DIR, exist_ok=True)
 

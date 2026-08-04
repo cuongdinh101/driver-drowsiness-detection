@@ -16,6 +16,7 @@ env/
 logs/*.csv
 reports/*.txt
 reports/*.csv
+screenshots/*.png
 
 # Log / temp files
 *.log
@@ -23,6 +24,7 @@ reports/*.csv
 
 # Test / coverage artifacts
 .pytest_cache/
+.cache/
 .coverage
 htmlcov/
 

@@ -1,4 +1,6 @@
-# detector.py — Core detection logic: EAR, MAR, MediaPipe FaceMesh
+# detector.py — Thuật toán phát hiện cốt lõi: EAR, MAR và MediaPipe
+
+import os
 
 import numpy as np
 import mediapipe as mp
@@ -12,25 +14,26 @@ from config import (
     RIGHT_EYE_INDICES,
     LEFT_EYE_INDICES,
     MOUTH_INDICES,
+    FACE_LANDMARKER_MODEL_PATH,
 )
 
 
 def _euclidean(p1: np.ndarray, p2: np.ndarray) -> float:
-    """Compute Euclidean distance between two 2-D points."""
+    """Tính khoảng cách Euclid giữa hai điểm trong ảnh hai chiều."""
     return float(np.linalg.norm(p1 - p2))
 
 
 def _compute_ear(eye_points: np.ndarray) -> float:
     """
-    Compute Eye Aspect Ratio using the Soukupova & Cech formula.
+    Tính tỷ lệ hình học mắt EAR theo công thức Soukupová và Čech.
 
-    eye_points shape: (6, 2)  → [p1, p2, p3, p4, p5, p6]
-        p1 = left corner
-        p2 = top-left
-        p3 = top-right
-        p4 = right corner
-        p5 = bottom-right
-        p6 = bottom-left
+    Kích thước eye_points: (6, 2) → [p1, p2, p3, p4, p5, p6]
+        p1 = khóe trái
+        p2 = mí trên trái
+        p3 = mí trên phải
+        p4 = khóe phải
+        p5 = mí dưới phải
+        p6 = mí dưới trái
 
     EAR = (||p2-p6|| + ||p3-p5||) / (2 * ||p1-p4||)
     """
@@ -49,15 +52,15 @@ def _compute_ear(eye_points: np.ndarray) -> float:
 
 def _compute_mar(mouth_points: dict) -> float:
     """
-    Compute Mouth Aspect Ratio.
+    Tính tỷ lệ hình học miệng MAR.
 
-    Uses multiple vertical landmark pairs for robustness:
-        vertical pairs  : (13, 14), (82, 87), (312, 317)
-        horizontal pair : (78, 308)
+    Sử dụng nhiều cặp landmark theo chiều dọc để tăng độ ổn định:
+        cặp đứng  : (13, 14), (82, 87), (312, 317)
+        cặp ngang : (78, 308)
 
     MAR = mean(vertical distances) / horizontal distance
     """
-    # mouth_points is a dict: landmark_index -> np.ndarray([x, y])
+    # mouth_points là ánh xạ: chỉ số landmark → np.ndarray([x, y])
     top_centre    = mouth_points[13]
     bot_centre    = mouth_points[14]
     left_corner   = mouth_points[78]
@@ -80,56 +83,78 @@ def _compute_mar(mouth_points: dict) -> float:
 
 
 def _compute_closure_ear(left_ear: float, right_ear: float) -> float:
-    """Return the eye metric used for safety decisions."""
+    """Trả về chỉ số EAR dùng để đưa ra quyết định cảnh báo."""
     return min(left_ear, right_ear)
 
 
 class Detector:
     """
-    Wraps MediaPipe FaceMesh and exposes a single `process_frame` method
-    that returns all detection metrics needed by the alert system and UI.
+    Bao bọc MediaPipe Face Landmarker và cung cấp phương thức `process_frame`
+    trả về toàn bộ chỉ số cần thiết cho cảnh báo và giao diện.
     """
 
     def __init__(self):
-        self._mp_face_mesh = mp.solutions.face_mesh
-        self._face_mesh = self._mp_face_mesh.FaceMesh(
-            max_num_faces=MAX_NUM_FACES,
-            refine_landmarks=REFINE_LANDMARKS,
-            min_detection_confidence=MIN_DETECTION_CONFIDENCE,
+        # API FaceMesh cũ yêu cầu ngữ cảnh NSOpenGL trên macOS và có thể dừng
+        # ngay với lỗi "Could not create an NSOpenGLPixelFormat". MediaPipe
+        # Tasks cho phép chọn CPU rõ ràng để tránh phụ thuộc GPU này.
+        model_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            FACE_LANDMARKER_MODEL_PATH,
+        )
+        if not os.path.isfile(model_path):
+            raise FileNotFoundError(
+                f"Face Landmarker model not found: {model_path}"
+            )
+
+        base_options = mp.tasks.BaseOptions(
+            model_asset_path=model_path,
+            delegate=mp.tasks.BaseOptions.Delegate.CPU,
+        )
+        options = mp.tasks.vision.FaceLandmarkerOptions(
+            base_options=base_options,
+            running_mode=mp.tasks.vision.RunningMode.IMAGE,
+            num_faces=MAX_NUM_FACES,
+            min_face_detection_confidence=MIN_DETECTION_CONFIDENCE,
+            min_face_presence_confidence=MIN_DETECTION_CONFIDENCE,
             min_tracking_confidence=MIN_TRACKING_CONFIDENCE,
+            output_face_blendshapes=False,
+            output_facial_transformation_matrixes=False,
+        )
+        self._face_landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(
+            options
         )
 
     def _landmark_to_pixel(
         self, landmark, width: int, height: int
     ) -> np.ndarray:
-        """Convert a normalised MediaPipe landmark to pixel coordinates."""
+        """Chuyển landmark chuẩn hóa của MediaPipe sang tọa độ pixel."""
         x = int(landmark.x * width)
         y = int(landmark.y * height)
         return np.array([x, y], dtype=np.float32)
 
     def process_frame(self, frame: np.ndarray) -> dict:
         """
-        Run face-mesh detection on *frame* (BGR, as returned by OpenCV).
+        Phát hiện landmark khuôn mặt trên *frame* BGR do OpenCV cung cấp.
 
-        Returns a dict with keys:
-            left_ear        float  — EAR for the left eye
-            right_ear       float  — EAR for the right eye
-            ear             float  — average EAR
-            closure_ear     float  — lower EAR; used for safety detection
-            mar             float  — Mouth Aspect Ratio
-            face_detected   bool
-            landmarks       list   — raw MediaPipe NormalizedLandmark objects
-            left_eye_points  list of np.ndarray  — pixel coords (6 points)
-            right_eye_points list of np.ndarray  — pixel coords (6 points)
-            mouth_points     list of np.ndarray  — pixel coords (convex hull)
+        Kết quả là dictionary với các khóa:
+            left_ear         — EAR mắt trái
+            right_ear        — EAR mắt phải
+            ear              — EAR trung bình
+            closure_ear      — EAR nhỏ hơn dùng cho cảnh báo
+            mar              — tỷ lệ hình học miệng
+            face_detected    — có phát hiện khuôn mặt hay không
+            landmarks        — các landmark MediaPipe ban đầu
+            left_eye_points  — sáu tọa độ pixel mắt trái
+            right_eye_points — sáu tọa độ pixel mắt phải
+            mouth_points     — các tọa độ pixel đường bao miệng
         """
         h, w = frame.shape[:2]
 
-        # MediaPipe expects RGB
+        # MediaPipe nhận ảnh theo thứ tự màu RGB.
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        rgb.flags.writeable = False
-        results = self._face_mesh.process(rgb)
-        rgb.flags.writeable = True
+        rgb = np.ascontiguousarray(rgb)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        results = self._face_landmarker.detect(mp_image)
 
         default = dict(
             left_ear=0.0,
@@ -144,14 +169,13 @@ class Detector:
             mouth_points=[],
         )
 
-        if not results.multi_face_landmarks:
+        if not results.face_landmarks:
             return default
 
-        # Use the first detected face only
-        face_landmarks = results.multi_face_landmarks[0]
-        lm = face_landmarks.landmark  # list of NormalizedLandmark
+        # Chỉ sử dụng khuôn mặt đầu tiên được phát hiện
+        lm = results.face_landmarks[0]
 
-        # ── Eye points ────────────────────────────────────────────────────────
+        # ── Các điểm mắt ─────────────────────────────────────────────────────
         right_eye_pts = np.array(
             [self._landmark_to_pixel(lm[i], w, h) for i in RIGHT_EYE_INDICES]
         )
@@ -162,20 +186,20 @@ class Detector:
         right_ear = _compute_ear(right_eye_pts)
         left_ear  = _compute_ear(left_eye_pts)
         avg_ear   = (right_ear + left_ear) / 2.0
-        # Use the more-closed eye for safety detection. The average remains
-        # available for diagnostics, while closure_ear catches sustained
-        # unilateral eye closure that averaging can hide.
+        # Ưu tiên mắt nhắm hơn cho quyết định an toàn. EAR trung bình vẫn được
+        # giữ để quan sát, còn closure_ear phát hiện một mắt nhắm kéo dài mà
+        # phép lấy trung bình có thể che bớt.
         closure_ear = _compute_closure_ear(left_ear, right_ear)
 
-        # ── Mouth points ──────────────────────────────────────────────────────
+        # ── Các điểm miệng ───────────────────────────────────────────────────
         mouth_dict = {
             idx: self._landmark_to_pixel(lm[idx], w, h)
             for idx in MOUTH_INDICES
         }
         mar = _compute_mar(mouth_dict)
 
-        # Ordered mouth contour points for drawing (outer lip outline)
-        # We use a broader set of indices for a nicer visual contour
+        # Các điểm đường bao môi đã sắp thứ tự để phục vụ việc vẽ
+        # Dùng nhiều điểm hơn nhóm tính MAR để đường viền trực quan hơn
         outer_lip_indices = [
             61, 185, 40, 39, 37, 0, 267, 269, 270, 409,
             291, 375, 321, 405, 314, 17, 84, 181, 91, 146,
@@ -198,5 +222,5 @@ class Detector:
         )
 
     def close(self):
-        """Release MediaPipe resources."""
-        self._face_mesh.close()
+        """Giải phóng tài nguyên MediaPipe."""
+        self._face_landmarker.close()

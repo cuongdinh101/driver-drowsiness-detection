@@ -1,14 +1,44 @@
-# main.py — Driver Drowsiness Detection — Entry Point
+# main.py — Điểm bắt đầu của hệ thống phát hiện buồn ngủ
 #
-# Controls
-#   q / Q  : quit
-#   r / R  : reset detection state and cumulative counts
+# Phím điều khiển
+#   q / Q  : thoát
+#   r / R  : đặt lại trạng thái và các bộ đếm
 
 import argparse
 import os
 import sys
 import time
 from datetime import datetime
+
+# Lưu font cache của Matplotlib/MediaPipe trong dự án có quyền ghi, thay vì thư
+# mục Library của macOS có thể không khả dụng trong terminal được quản lý.
+os.environ.setdefault(
+    "MPLCONFIGDIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "matplotlib"),
+)
+
+
+def _restart_in_project_venv() -> None:
+    """Chạy lại bằng môi trường Python riêng khi người dùng gọi python3."""
+    venv_dir = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        ".venv",
+    )
+    project_python = os.path.join(venv_dir, "bin", "python")
+    if not os.path.isfile(project_python):
+        return
+    if os.path.abspath(sys.prefix) == os.path.abspath(venv_dir):
+        return
+
+    print("[INFO] Switching to the project Python environment (.venv)…")
+    os.execv(project_python, [project_python, os.path.abspath(__file__), *sys.argv[1:]])
+
+
+# Chuyển môi trường trước khi import OpenCV/MediaPipe để tránh nạp các gói toàn
+# hệ thống không tương thích khi người dùng chạy lệnh python3.
+if __name__ == "__main__":
+    _restart_in_project_venv()
+
 
 import cv2
 import numpy as np
@@ -29,17 +59,16 @@ from logger          import DrowsinessLogger
 from session_report  import generate_report
 
 
-# ── Drawing helpers ────────────────────────────────────────────────────────────
+# ── Các hàm hỗ trợ vẽ giao diện ───────────────────────────────────────────────
 
 def _pts_to_int32(points) -> np.ndarray:
-    """Convert a list of np.ndarray([x, y]) to the (N, 1, 2) int32 array
-    that cv2.polylines / cv2.fillPoly expect."""
+    """Đổi danh sách điểm [x, y] thành mảng int32 mà OpenCV yêu cầu."""
     arr = np.array([[int(p[0]), int(p[1])] for p in points], dtype=np.int32)
     return arr.reshape((-1, 1, 2))
 
 
 def draw_eye_contour(frame: np.ndarray, eye_points, color) -> None:
-    """Draw a closed polyline around the 6 eye landmarks."""
+    """Vẽ đường khép kín đi qua sáu landmark của mắt."""
     if len(eye_points) < 2:
         return
     pts = _pts_to_int32(eye_points)
@@ -50,7 +79,7 @@ def draw_eye_contour(frame: np.ndarray, eye_points, color) -> None:
 
 
 def draw_mouth_contour(frame: np.ndarray, mouth_points, color) -> None:
-    """Draw a closed polyline around the outer lip landmarks."""
+    """Vẽ đường khép kín quanh các landmark viền môi."""
     if len(mouth_points) < 2:
         return
     pts = _pts_to_int32(mouth_points)
@@ -71,18 +100,18 @@ def draw_status_panel(
     fatigue_score: float,
 ) -> None:
     """
-    Draw a semi-transparent status panel in the top-left corner showing
-    the current state, EAR, threshold, MAR, alert count, and yawn count.
+    Vẽ bảng trạng thái bán trong suốt ở góc trên trái, gồm trạng thái, EAR,
+    ngưỡng, MAR, số cảnh báo và số lần ngáp.
     """
     x, y  = PANEL_X, PANEL_Y
     pw, ph = PANEL_WIDTH, PANEL_HEIGHT
 
-    # Semi-transparent black background
+    # Nền đen bán trong suốt
     overlay = frame.copy()
     cv2.rectangle(overlay, (x, y), (x + pw, y + ph), COLOR_BLACK, -1)
     cv2.addWeighted(overlay, PANEL_ALPHA, frame, 1 - PANEL_ALPHA, 0, frame)
 
-    # State colour
+    # Màu tương ứng với trạng thái
     state_color = {
         "NORMAL":  COLOR_GREEN,
         "WARNING": COLOR_ORANGE,
@@ -96,35 +125,35 @@ def draw_status_panel(
     tx         = x + 10
     ty_start   = y + 22
 
-    # Row 0 — State label
+    # Dòng 0 — trạng thái
     cv2.putText(frame, f"STATE : {state}", (tx, ty_start),
                 font, font_small, state_color, 2, cv2.LINE_AA)
 
-    # Row 1 — EAR
+    # Dòng 1 — EAR
     ear_color = COLOR_RED if ear < ear_threshold else COLOR_GREEN
     cv2.putText(frame, f"EAR*  : {ear:.3f}", (tx, ty_start + lh),
                 font, font_label, ear_color, 1, cv2.LINE_AA)
 
-    # Row 2 — Threshold (dynamic or default)
+    # Dòng 2 — ngưỡng động hoặc ngưỡng mặc định
     thr_label = "[CAL]" if calibrated else "[DEF]"
     thr_color = COLOR_GREEN if calibrated else COLOR_WHITE
     cv2.putText(frame, f"THR   : {ear_threshold:.3f} {thr_label}", (tx, ty_start + 2 * lh),
                 font, font_label, thr_color, 1, cv2.LINE_AA)
 
-    # Row 3 — MAR
+    # Dòng 3 — MAR
     mar_color = COLOR_YELLOW if yawn_detected else COLOR_WHITE
     cv2.putText(frame, f"MAR   : {mar:.3f}", (tx, ty_start + 3 * lh),
                 font, font_label, mar_color, 1, cv2.LINE_AA)
 
-    # Row 4 — Alert count
+    # Dòng 4 — số lần cảnh báo
     cv2.putText(frame, f"ALERTS: {alert_count}", (tx, ty_start + 4 * lh),
                 font, font_label, COLOR_WHITE, 1, cv2.LINE_AA)
 
-    # Row 5 — Yawn count
+    # Dòng 5 — số lần ngáp
     cv2.putText(frame, f"YAWNS : {yawn_count}", (tx, ty_start + 5 * lh),
                 font, font_label, COLOR_WHITE, 1, cv2.LINE_AA)
 
-    # Row 6 — Fatigue score
+    # Dòng 6 — điểm mệt mỏi
     fatigue_pct = int(fatigue_score)
     if fatigue_pct <= 30:
         fatigue_color = COLOR_GREEN
@@ -135,13 +164,13 @@ def draw_status_panel(
     cv2.putText(frame, f"FATIGUE: {fatigue_pct}%", (tx, ty_start + 6 * lh),
                 font, font_label, fatigue_color, 1, cv2.LINE_AA)
 
-    # Separator
+    # Đường phân cách
     cv2.line(frame,
              (x, ty_start + 7 * lh - 6),
              (x + pw, ty_start + 7 * lh - 6),
              COLOR_WHITE, 1)
 
-    # Row 7 — Yawn indicator
+    # Dòng 7 — thông báo ngáp
     if yawn_detected:
         cv2.putText(frame, "YAWNING DETECTED", (tx, ty_start + 7 * lh + 4),
                     font, font_label, COLOR_YELLOW, 1, cv2.LINE_AA)
@@ -149,13 +178,13 @@ def draw_status_panel(
 
 def draw_alert_text(frame: np.ndarray, state: str, frame_count: int) -> None:
     """
-    Draw a large centred alert text when in WARNING or DROWSY state.
-    DROWSY text blinks at approximately 2 Hz.
+    Vẽ chữ cảnh báo lớn ở giữa khi WARNING hoặc DROWSY.
+    Chữ DROWSY nhấp nháy với tần số xấp xỉ 2 Hz.
     """
     h, w = frame.shape[:2]
 
     if state == "DROWSY":
-        # Blink: show for ~15 frames, hide for ~15 frames (assumes ~30 fps → 2 Hz)
+        # Nhấp nháy: hiện khoảng 15 frame, ẩn khoảng 15 frame ở 30 FPS
         if (frame_count // 15) % 2 == 0:
             text      = "DROWSY!"
             font_size = 2.2
@@ -166,7 +195,7 @@ def draw_alert_text(frame: np.ndarray, state: str, frame_count: int) -> None:
             tx = (w - tw) // 2
             ty = (h + th) // 2
 
-            # Drop-shadow for legibility
+            # Đổ bóng để chữ dễ đọc
             cv2.putText(frame, text, (tx + 3, ty + 3),
                         font, font_size, COLOR_BLACK, thickness + 2, cv2.LINE_AA)
             cv2.putText(frame, text, (tx, ty),
@@ -189,7 +218,7 @@ def draw_alert_text(frame: np.ndarray, state: str, frame_count: int) -> None:
 
 
 def draw_bottom_bar(frame: np.ndarray) -> None:
-    """Draw a semi-transparent bottom info bar."""
+    """Vẽ thanh hướng dẫn bán trong suốt ở cuối khung hình."""
     h, w = frame.shape[:2]
     bar_h = 28
     overlay = frame.copy()
@@ -203,8 +232,33 @@ def draw_bottom_bar(frame: np.ndarray) -> None:
     cv2.putText(frame, msg, (tx, h - 8), font, 0.45, COLOR_WHITE, 1, cv2.LINE_AA)
 
 
+def draw_screenshot_notice(frame: np.ndarray) -> None:
+    """Hiển thị xác nhận trực quan sau khi người dùng lưu ảnh."""
+    text = "DA LUU ANH VAO THU MUC screenshots"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.62
+    thickness = 2
+    (tw, th), _ = cv2.getTextSize(text, font, scale, thickness)
+    h, w = frame.shape[:2]
+    x = max(10, (w - tw) // 2)
+    y = h - 48
+
+    overlay = frame.copy()
+    cv2.rectangle(
+        overlay,
+        (x - 10, y - th - 10),
+        (x + tw + 10, y + 8),
+        COLOR_BLACK,
+        -1,
+    )
+    cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
+    cv2.putText(
+        frame, text, (x, y), font, scale, COLOR_GREEN, thickness, cv2.LINE_AA
+    )
+
+
 def draw_no_face_warning(frame: np.ndarray) -> None:
-    """Overlay a subtle message when no face is detected."""
+    """Hiển thị thông báo khi không phát hiện khuôn mặt."""
     h, w = frame.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
     text = "No face detected"
@@ -212,17 +266,17 @@ def draw_no_face_warning(frame: np.ndarray) -> None:
 
 
 def draw_fps(frame: np.ndarray, fps: float) -> None:
-    """Draw current FPS in the top-right corner."""
+    """Hiển thị FPS hiện tại ở góc trên phải."""
     h, w = frame.shape[:2]
     text = f"FPS: {fps:.1f}"
     cv2.putText(frame, text, (w - 110, 25),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, COLOR_WHITE, 1, cv2.LINE_AA)
 
 
-# ── Screenshot ───────────────────────────────────────────────────────────────
+# ── Chụp ảnh minh chứng ──────────────────────────────────────────────────────
 
 def save_screenshot(frame: np.ndarray) -> str:
-    """Save an annotated frame and return its absolute path."""
+    """Lưu frame đã chú thích và trả về đường dẫn tuyệt đối."""
     os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     path = os.path.join(SCREENSHOTS_DIR, f"demo_{timestamp}.png")
@@ -231,15 +285,14 @@ def save_screenshot(frame: np.ndarray) -> str:
     return os.path.abspath(path)
 
 
-# ── Calibration ───────────────────────────────────────────────────────────────
+# ── Hiệu chỉnh ngưỡng ────────────────────────────────────────────────────────
 
 def calculate_calibrated_threshold(ear_samples) -> tuple:
     """
-    Return (threshold, baseline_ear, clean_sample_count).
+    Trả về bộ (ngưỡng, EAR cơ sở, số mẫu sạch).
 
-    The lowest and highest sample tails are removed before taking the median,
-    making calibration resistant to blinks, tracking spikes, and other
-    short-lived outliers.
+    Loại phần đuôi thấp và cao trước khi lấy trung vị, giúp hiệu chỉnh ít bị
+    ảnh hưởng bởi chớp mắt, dao động theo dõi và ngoại lai ngắn hạn.
     """
     samples = np.asarray(ear_samples, dtype=np.float64)
     samples = samples[np.isfinite(samples)]
@@ -263,10 +316,9 @@ def calculate_calibrated_threshold(ear_samples) -> tuple:
 
 def run_calibration(cap: cv2.VideoCapture, detector):
     """
-    Show a CALIBRATION_DURATION-second screen, collect open-eye EAR samples,
-    and return (ear_threshold, baseline_ear, n_samples, calibrated_bool).
-    Returns None when the user presses Q to cancel the application.
-    Falls back to EAR_THRESHOLD if not enough samples collected.
+    Hiển thị màn hình hiệu chỉnh, thu mẫu EAR khi mắt mở và trả về bộ
+    (ngưỡng, EAR cơ sở, số mẫu, trạng thái hiệu chỉnh). Trả về None khi người
+    dùng nhấn Q. Dùng ngưỡng mặc định nếu không thu đủ mẫu.
     """
     ear_samples = []
     start_time  = time.time()
@@ -292,7 +344,7 @@ def run_calibration(cap: cv2.VideoCapture, detector):
         h, w = frame.shape[:2]
         font = cv2.FONT_HERSHEY_SIMPLEX
 
-        # Semi-transparent top banner
+        # Dải thông báo bán trong suốt ở phía trên
         overlay = frame.copy()
         cv2.rectangle(overlay, (0, 0), (w, 95), COLOR_BLACK, -1)
         cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
@@ -321,7 +373,7 @@ def run_calibration(cap: cv2.VideoCapture, detector):
         return EAR_THRESHOLD, 0.0, len(ear_samples), False
 
 
-# ── Main application ───────────────────────────────────────────────────────────
+# ── Chương trình chính ────────────────────────────────────────────────────────
 
 def _non_negative_camera_id(value: str) -> int:
     camera_id = int(value)
@@ -338,7 +390,7 @@ def _ear_threshold_value(value: str) -> float:
 
 
 def parse_args(argv=None):
-    """Parse and validate command-line options."""
+    """Đọc và kiểm tra các tham số dòng lệnh."""
     parser = argparse.ArgumentParser(
         description="Real-time driver drowsiness detection",
     )
@@ -376,7 +428,7 @@ def main(argv=None):
     print("  Press Q to quit | Press R to reset | Press C to recalibrate")
     print("=" * 60)
 
-    # Initialise subsystems
+    # Khởi tạo các hệ thống con
     detector = Detector()
     alert    = AlertSystem()   # default threshold; updated after calibration
     logger   = DrowsinessLogger()
@@ -385,7 +437,7 @@ def main(argv=None):
     print(f"  Log file: {logger.log_path}")
     print()
 
-    # Open webcam
+    # Mở webcam
     cap = cv2.VideoCapture(args.camera)
     if not cap.isOpened():
         print(f"[ERROR] Cannot open webcam (device {args.camera}). Exiting.")
@@ -394,11 +446,11 @@ def main(argv=None):
         detector.close()
         sys.exit(1)
 
-    # Try to set a reasonable resolution
+    # Thiết lập độ phân giải phù hợp
     cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-    # ── Calibration phase ─────────────────────────────────────────────────────
+    # ── Giai đoạn hiệu chỉnh ──────────────────────────────────────────────────
     if args.ear_threshold is not None:
         ear_threshold = args.ear_threshold
         calibrated = False
@@ -433,7 +485,7 @@ def main(argv=None):
     fps_timer    = time.time()
     fps_interval = 30   # recalculate FPS every N frames
 
-    # Event logging de-bounce: avoid logging the same event on every frame
+    # Chống ghi lặp cùng một sự kiện ở mọi frame
     _last_state        = "NORMAL"
     _last_yawn         = False
     _drowsy_log_frames = 0   # frames since last DROWSY log
@@ -443,6 +495,7 @@ def main(argv=None):
     _last_r_time  = 0.0
     _last_c_time  = 0.0
     _last_s_time  = 0.0
+    screenshot_notice_until = 0.0
 
     session_start   = time.time()
     max_fatigue     = 0.0
@@ -469,10 +522,10 @@ def main(argv=None):
                 continue
             camera_read_failures = 0
 
-            # Mirror effect (more intuitive for the driver)
+            # Lật gương để người dùng quan sát tự nhiên hơn
             frame = cv2.flip(frame, 1)
 
-            # ── Detection ─────────────────────────────────────────────────────
+            # ── Phát hiện ─────────────────────────────────────────────────────
             result = detector.process_frame(frame)
             closure_ear = result.get("closure_ear", result["ear"])
             state = alert.update(
@@ -485,13 +538,13 @@ def main(argv=None):
             mar           = result["mar"]
             face_detected = result["face_detected"]
 
-            # Track session-level fatigue stats for end-of-session report
+            # Theo dõi thống kê điểm mệt mỏi để tạo báo cáo cuối phiên
             if alert.fatigue_score > max_fatigue:
                 max_fatigue = alert.fatigue_score
             _fatigue_sum    += alert.fatigue_score
             _fatigue_frames += 1
 
-            # ── Logging (edge-triggered) ───────────────────────────────────────
+            # ── Ghi nhật ký theo thời điểm bắt đầu sự kiện ────────────────────
             drowsy_started = (
                 state == "DROWSY" and _last_state != "DROWSY"
             )
@@ -517,8 +570,8 @@ def main(argv=None):
             _last_state = state
             _last_yawn  = alert.yawn_detected
 
-            # ── Drawing ───────────────────────────────────────────────────────
-            # Eye contours
+            # ── Vẽ giao diện ──────────────────────────────────────────────────
+            # Đường bao mắt
             if face_detected:
                 eye_color = COLOR_RED if ear < ear_threshold else COLOR_GREEN
                 draw_eye_contour(frame, result["left_eye_points"],  eye_color)
@@ -529,7 +582,7 @@ def main(argv=None):
             else:
                 draw_no_face_warning(frame)
 
-            # Status panel (always visible)
+            # Bảng trạng thái luôn hiển thị
             draw_status_panel(
                 frame,
                 state         = state,
@@ -543,10 +596,10 @@ def main(argv=None):
                 fatigue_score = alert.fatigue_score,
             )
 
-            # Central alert text
+            # Chữ cảnh báo ở giữa màn hình
             draw_alert_text(frame, state, frame_count)
 
-            # FPS counter
+            # Bộ đếm FPS
             frame_count += 1
             if frame_count % fps_interval == 0:
                 elapsed  = time.time() - fps_timer
@@ -554,12 +607,13 @@ def main(argv=None):
                 fps_timer = time.time()
             draw_fps(frame, fps)
 
-            # Bottom bar
+            # Thanh hướng dẫn phía dưới
             draw_bottom_bar(frame)
+            if time.time() < screenshot_notice_until:
+                draw_screenshot_notice(frame)
 
-            # Optional evidence frame on the DROWSY leading edge. This is
-            # opt-in because screenshots may contain personally identifiable
-            # visual data.
+            # Có thể lưu ảnh minh chứng khi vừa chuyển sang DROWSY. Tính năng
+            # này cần được bật vì ảnh có thể chứa dữ liệu nhận diện cá nhân.
             if args.auto_screenshot and drowsy_started:
                 try:
                     screenshot_path = save_screenshot(frame)
@@ -567,10 +621,10 @@ def main(argv=None):
                 except OSError as exc:
                     print(f"[ERROR] {exc}")
 
-            # ── Display ───────────────────────────────────────────────────────
+            # ── Hiển thị ──────────────────────────────────────────────────────
             cv2.imshow("Driver Drowsiness Detection", frame)
 
-            # ── Keyboard handling ─────────────────────────────────────────────
+            # ── Xử lý bàn phím ────────────────────────────────────────────────
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), ord("Q")):
                 print("\n[INFO] Quit key pressed. Exiting…")
@@ -605,6 +659,7 @@ def main(argv=None):
                     _last_s_time = _now
                     try:
                         screenshot_path = save_screenshot(frame)
+                        screenshot_notice_until = time.time() + 2.0
                         print(f"[INFO] Screenshot saved: {screenshot_path}")
                     except OSError as exc:
                         print(f"[ERROR] {exc}")
@@ -613,7 +668,7 @@ def main(argv=None):
         print("\n[INFO] Interrupted by user.")
 
     finally:
-        # ── Session report ────────────────────────────────────────────────────
+        # ── Báo cáo phiên ─────────────────────────────────────────────────────
         avg_fatigue = _fatigue_sum / _fatigue_frames if _fatigue_frames > 0 else 0.0
         generate_report(
             session_start = session_start,
@@ -624,7 +679,7 @@ def main(argv=None):
             log_path      = logger.log_path,
         )
 
-        # ── Cleanup ───────────────────────────────────────────────────────────
+        # ── Giải phóng tài nguyên ─────────────────────────────────────────────
         logger.log_session_end(alert.alert_count, alert.yawn_count)
         logger.close()
         detector.close()

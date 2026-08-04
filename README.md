@@ -172,8 +172,7 @@ Driver_drowsiness_detection/
 ├── logger.py            CSV event logger
 ├── session_report.py    End-of-session risk report generator
 ├── config.py            All constants, thresholds, colours
-├── requirements.txt     Pinned dependencies (mediapipe==0.10.9)
-├── CLAUDE.md            AI assistant context / handoff documentation
+├── requirements.txt     Pinned runtime dependencies
 ├── README.md            This file
 │
 ├── sounds/
